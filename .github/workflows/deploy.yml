@@ -1,0 +1,128 @@
+
+name: Industrix Website CI-CD
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Deploy Industrix to AWS EC2
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # 1. Download source code from GitHub
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # 2. Detect website folder and prepare deployment package
+      - name: Prepare Website Files
+        shell: bash
+        run: |
+          set -e
+
+          if [ -f "index.html" ]; then
+            SITE_DIR="."
+          elif [ -f "Industrix/Industrix/index.html" ]; then
+            SITE_DIR="Industrix/Industrix"
+          elif [ -f "Industrix/index.html" ]; then
+            SITE_DIR="Industrix"
+          else
+            echo "ERROR: index.html not found!"
+            exit 1
+          fi
+
+          echo "Website folder: $SITE_DIR"
+
+          tar -czf deploy.tar.gz \
+            --exclude='.git' \
+            --exclude='.github' \
+            -C "$SITE_DIR" .
+
+          echo "Website package created successfully."
+
+      # 3. Install and configure Nginx on EC2
+      - name: Install and Configure Nginx
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+
+            sudo apt-get update -y
+            sudo apt-get install -y nginx
+
+            sudo mkdir -p /var/www/industrix
+
+            sudo tee /etc/nginx/sites-available/industrix > /dev/null <<'EOF'
+            server {
+                listen 80;
+                server_name _;
+
+                root /var/www/industrix;
+                index index.html;
+
+                location / {
+                    try_files $uri $uri/ =404;
+                }
+            }
+            EOF
+
+            sudo ln -sfn /etc/nginx/sites-available/industrix /etc/nginx/sites-enabled/industrix
+
+            sudo rm -f /etc/nginx/sites-enabled/default
+
+            sudo nginx -t
+
+            sudo systemctl enable nginx
+            sudo systemctl start nginx
+
+      # 4. Transfer website package to EC2
+      - name: Copy Website to EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: "deploy.tar.gz"
+          target: "/home/ubuntu/"
+          overwrite: true
+
+      # 5. Extract files and deploy website
+      - name: Deploy Website on EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+
+            sudo mkdir -p /var/www/industrix
+
+            sudo find /var/www/industrix -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+
+            sudo tar -xzf /home/ubuntu/deploy.tar.gz -C /var/www/industrix
+
+            sudo chown -R www-data:www-data /var/www/industrix
+
+            sudo find /var/www/industrix -type d -exec chmod 755 {} \;
+
+            sudo find /var/www/industrix -type f -exec chmod 644 {} \;
+
+            sudo nginx -t
+
+            sudo systemctl enable nginx
+            sudo systemctl reload nginx
+
+            rm -f /home/ubuntu/deploy.tar.gz
+
+            echo "=================================="
+            echo "INDUSTRIX DEPLOYMENT SUCCESSFUL"
+            echo "=================================="
